@@ -101,8 +101,9 @@ def _lookup_js(solution, participants, n_rounds, event_name):
         "  var t=document.getElementById('ev-ttl');if(t)t.textContent=EVENT;",
         "  var s=document.getElementById('ev-sub');if(s)s.textContent=ROUNDS.length+' rotations · Trouvez votre nom';",
         "})();",
+        "function nrm(s){return s.toLowerCase().normalize('NFD').replace(/[\\u0300-\\u036f]/g,'');}",
         "function doSearch(){",
-        "  var q=document.getElementById('inp').value.trim().toLowerCase();",
+        "  var q=nrm(document.getElementById('inp').value.trim());",
         "  var res=document.getElementById('res');",
         "  var det=document.getElementById('det');",
         "  det.style.display='none';",
@@ -111,7 +112,7 @@ def _lookup_js(solution, participants, n_rounds, event_name):
         "  for(var i=0;i<names.length;i++){",
         "    var words=q.split(' ');",
         "    for(var w=0;w<words.length;w++){",
-        "      if(words[w]&&names[i].toLowerCase().indexOf(words[w])>=0){found.push(names[i]);break;}",
+        "      if(words[w]&&nrm(names[i]).indexOf(words[w])>=0){found.push(names[i]);break;}",
         "    }",
         "  }",
         "  if(!found.length){res.innerHTML='<p class=\"no-result\">Aucun résultat &mdash; vérifiez l’orthographe</p>';return;}",
@@ -183,6 +184,21 @@ def generate_lookup_html(solution, participants, n_rounds, event_name="Speed Bus
 
 
 
+# --- NOMS : majuscules / accents / espaces ignorés dans exclusions & obligations ---
+def _canon_key(s):
+    import unicodedata
+    s = " ".join(str(s).split()).casefold()
+    return "".join(c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn")
+
+
+def resolve_names(groups, participants):
+    """Remplace chaque nom saisi par son orthographe exacte dans la liste des
+    participants (comparaison sans tenir compte de la casse, des accents ni des
+    espaces multiples). Un nom introuvable est laissé tel quel → signalé par le diagnostic."""
+    lookup = {_canon_key(p): p for p in participants}
+    return [[lookup.get(_canon_key(n), n) for n in g] for g in groups]
+
+
 # --- DÉDUPLICATION DES HOMONYMES ---
 def deduplicate_names(names):
     """
@@ -212,7 +228,8 @@ def deduplicate_names(names):
     return result, renamed
 
 # --- DIAGNOSTIC ---
-def diagnose(participants, max_per_table, n_rounds, exclusion_groups, obligation_pairs):
+def diagnose(participants, max_per_table, n_rounds, exclusion_groups, obligation_pairs, table_groups=None):
+    table_groups = table_groups or []
     n_p = len(participants)
     n_t = math.ceil(n_p / max_per_table)
     table_size = n_p / n_t
@@ -238,7 +255,43 @@ def diagnose(participants, max_per_table, n_rounds, exclusion_groups, obligation
         for name in pair:
             if name and name not in all_names:
                 problems.append(f"❌ '{name}' (obligation) est introuvable dans la liste des participants.")
+    for group in table_groups:
+        for name in group:
+            if name and name not in all_names:
+                problems.append(f"❌ '{name}' (table imposée) est introuvable dans la liste des participants.")
 
+    if problems:
+        return problems, warnings
+
+    # Tables imposées : taille, exclusions, nombre de rotations
+    max_seats = math.ceil(n_p / n_t)
+    tg_clean = [list(dict.fromkeys(x.strip() for x in g if x.strip() in all_names)) for g in table_groups]
+    tg_clean = [g for g in tg_clean if len(g) >= 2]
+    for g in tg_clean:
+        if len(g) > max_seats:
+            problems.append(
+                f"❌ Table imposée impossible : [{', '.join(g)}] = {len(g)} personnes "
+                f"mais les tables font au plus {max_seats} places. "
+                f"→ Augmentez « Max personnes par table » ou réduisez le groupe."
+            )
+        for eg in exclusion_groups:
+            common = [x for x in g if x in [y.strip() for y in eg]]
+            if len(common) >= 2:
+                problems.append(
+                    f"❌ Contradiction : {' et '.join(common)} doivent être à la même table (table imposée) "
+                    f"mais sont en exclusion."
+                )
+    from collections import Counter as _Counter
+    occ = _Counter(name for g in tg_clean for name in g)
+    for name, c in occ.items():
+        if c > n_rounds:
+            problems.append(
+                f"❌ {name} est dans {c} tables imposées mais il n'y a que {n_rounds} rotations."
+            )
+    if len(tg_clean) > n_rounds * n_t:
+        problems.append(
+            f"❌ Trop de tables imposées ({len(tg_clean)}) pour {n_rounds} rotations × {n_t} tables."
+        )
     if problems:
         return problems, warnings
 
@@ -286,10 +339,41 @@ def diagnose(participants, max_per_table, n_rounds, exclusion_groups, obligation
 
 
 # --- ALGORITHME AMÉLIORÉ ---
-def solve_speed_business(participants, max_per_table, n_rounds, exclusion_groups, obligation_pairs):
+def solve_speed_business(participants, max_per_table, n_rounds, exclusion_groups, obligation_pairs, table_groups=None):
     n_p = len(participants)
     n_t = math.ceil(n_p / max_per_table)
     target = [n_p // n_t + (1 if t < n_p % n_t else 0) for t in range(n_t)]
+    table_groups = table_groups or []
+
+    # ── Tables imposées : chaque groupe est verrouillé sur UNE table d'UNE
+    #    rotation ; le recuit ne touche jamais à ces sièges. ─────────────────
+    pin = {}           # (rotation, personne) -> table
+    pinned_info = []   # (noms, rotation 1-based, table 1-based)
+    used  = {r: set() for r in range(n_rounds)}   # tables déjà verrouillées / rotation
+    busy  = {r: set() for r in range(n_rounds)}   # personnes déjà verrouillées / rotation
+    for g in table_groups:
+        idx = list(dict.fromkeys(participants.index(n) for n in g if n in participants))
+        if len(idx) < 2:
+            continue
+        placed = False
+        for r in sorted(range(n_rounds), key=lambda r: (len(used[r]), random.random())):
+            if any(p in busy[r] for p in idx):
+                continue
+            for t in range(n_t):
+                if t in used[r] or target[t] < len(idx):
+                    continue
+                if any(pin.get((r - 1, p)) == t or pin.get((r + 1, p)) == t for p in idx):
+                    continue
+                for p in idx:
+                    pin[(r, p)] = t
+                used[r].add(t); busy[r].update(idx)
+                pinned_info.append(([participants[p] for p in idx], r + 1, t + 1))
+                placed = True
+                break
+            if placed:
+                break
+        if not placed:
+            return None, 0, 0, 0, []
 
     excl_sets = [frozenset(i for i, name in enumerate(participants) if name in g)
                  for g in exclusion_groups if sum(1 for p in participants if p in g) >= 2]
@@ -368,15 +452,21 @@ def solve_speed_business(participants, max_per_table, n_rounds, exclusion_groups
             tc = [0] * n_t
             asgn = [-1] * n_p
             prev = plan[r - 1] if r > 0 else None
+            for p in range(n_p):                      # sièges verrouillés d'abord
+                if (r, p) in pin:
+                    asgn[p] = pin[(r, p)]; tc[asgn[p]] += 1
             unmet_count = {p: 0 for p in range(n_p)}
             for a, b in obl_idx:
                 if meet[a][b] == 0:
                     unmet_count[a] += 1; unmet_count[b] += 1
             order = sorted(range(n_p), key=lambda p: (-unmet_count[p], random.random()))
             for p in order:
+                if asgn[p] != -1:
+                    continue                          # déjà verrouillé
+                nxt = pin.get((r + 1, p), -1)         # table imposée à la rotation suivante
                 # Priorité 1 : anti-stag + exclusion respectées
                 valid = [t for t in range(n_t) if tc[t] < target[t]
-                         and (prev is None or t != prev[p]) and excl_ok(asgn, p, t)]
+                         and (prev is None or t != prev[p]) and t != nxt and excl_ok(asgn, p, t)]
                 # Priorité 2 : relâcher anti-stagnation
                 if not valid:
                     valid = [t for t in range(n_t) if tc[t] < target[t]
@@ -384,7 +474,7 @@ def solve_speed_business(participants, max_per_table, n_rounds, exclusion_groups
                 # Priorité 3 : relâcher exclusion (JAMAIS les doublons)
                 if not valid:
                     valid = [t for t in range(n_t) if tc[t] < target[t]
-                             and (prev is None or t != prev[p])]
+                             and (prev is None or t != prev[p]) and t != nxt]
                 # Priorité 4 : relâcher tout sauf capacité
                 if not valid:
                     valid = [t for t in range(n_t) if tc[t] < target[t]]
@@ -456,6 +546,7 @@ def solve_speed_business(participants, max_per_table, n_rounds, exclusion_groups
             if random.random() < 0.85:
                 # ── 2-swap ───────────────────────────────────────────────────
                 p1, p2 = random.sample(range(n_p), 2)
+                if (r, p1) in pin or (r, p2) in pin: continue
                 t1, t2 = plan[r][p1], plan[r][p2]
                 if t1 == t2: continue
                 plan[r][p1] = t2; plan[r][p2] = t1
@@ -514,6 +605,7 @@ def solve_speed_business(participants, max_per_table, n_rounds, exclusion_groups
                 tc_r = [0]*n_t
                 for q in range(n_p): tc_r[plan[r][q]]+=1
                 p1=random.randint(0,n_p-1); t1=plan[r][p1]
+                if (r,p1) in pin: continue
                 dests=[t for t in range(n_t) if t!=t1 and tc_r[t]<target[t]]
                 if not dests: continue
                 t2=random.choice(dests); plan[r][p1]=t2
@@ -553,12 +645,12 @@ def solve_speed_business(participants, max_per_table, n_rounds, exclusion_groups
             best_score=best_local; best_plan=best_local_plan
         if best_score==0: break
 
-    if best_plan is None: return None, 0, 0, 0
+    if best_plan is None: return None, 0, 0, 0, []
     m_final = build_m(best_plan)
     res = [pd.DataFrame([
         {"Participant": participants[p], "Table": best_plan[r][p]+1, "Rotation": r+1}
         for p in range(n_p)]) for r in range(n_rounds)]
-    return res, count_d(m_final), count_excl_viol(best_plan), count_obl_miss(m_final)
+    return res, count_d(m_final), count_excl_viol(best_plan), count_obl_miss(m_final), pinned_info
 
 
 # --- INTERFACE ---
@@ -588,20 +680,30 @@ if homonymes:
         f"Communiquez leur suffixe aux personnes concernées."
     )
 
-col1, col2 = st.columns(2)
+col1, col2, col3 = st.columns(3)
 with col1:
     st.markdown("### 🚫 Exclusions")
-    excl_input = st.text_area("Ex: Coach1,Coach2 (un groupe par ligne)", key="excl")
+    excl_input = st.text_area("Ex: Coach1,Coach2 (un groupe par ligne) — ne se croisent jamais", key="excl")
     exclusion_groups = [[n.strip() for n in line.split(',')]
                         for line in excl_input.split('\n') if ',' in line]
 with col2:
     st.markdown("### 🔗 Obligations")
-    obl_input = st.text_area("Ex: Jean,Marie (un binôme par ligne)", key="obl")
+    obl_input = st.text_area("Ex: Jean,Marie (un binôme par ligne) — se croisent au moins une fois", key="obl")
     obligation_pairs = [[n.strip() for n in line.split(',')]
                         for line in obl_input.split('\n') if ',' in line]
+with col3:
+    st.markdown("### 🪑 Tables imposées")
+    tg_input = st.text_area("Ex: Jean,Marie,Paul,Léa (un groupe par ligne) — réunis à la même table sur une rotation", key="tg")
+    table_groups = [[n.strip() for n in line.split(',')]
+                    for line in tg_input.split('\n') if ',' in line]
+
+# Tolérance majuscules / accents / espaces sur les noms saisis
+exclusion_groups = resolve_names(exclusion_groups, participants)
+obligation_pairs = resolve_names(obligation_pairs, participants)
+table_groups     = resolve_names(table_groups, participants)
 
 problems, warnings = diagnose(
-    participants, max_per_table, n_rounds, exclusion_groups, obligation_pairs)
+    participants, max_per_table, n_rounds, exclusion_groups, obligation_pairs, table_groups)
 
 if problems:
     st.markdown("---")
@@ -626,13 +728,14 @@ else:
 if not problems:
     if st.button("🚀 Générer la solution"):
         with st.spinner("Optimisation en cours..."):
-            solution, doublons, excl_violations, obl_violations = solve_speed_business(
-                participants, max_per_table, n_rounds, exclusion_groups, obligation_pairs)
+            solution, doublons, excl_violations, obl_violations, pinned_info = solve_speed_business(
+                participants, max_per_table, n_rounds, exclusion_groups, obligation_pairs, table_groups)
         if solution:
             st.session_state['solution']       = solution
             st.session_state['doublons']       = doublons
             st.session_state['excl_violations']= excl_violations
             st.session_state['obl_violations'] = obl_violations
+            st.session_state['pinned_info']    = pinned_info
             st.session_state['snap_parts']     = list(participants)
             st.session_state['snap_rounds']    = int(n_rounds)
             st.session_state['snap_mpt']       = int(max_per_table)
@@ -651,6 +754,7 @@ if not problems:
         max_per_table    = st.session_state['snap_mpt']
         event_name       = st.session_state['snap_event']
         obligation_pairs = st.session_state['snap_obl_pairs']
+        pinned_info      = st.session_state.get('pinned_info', [])
         n_t              = math.ceil(len(participants) / max_per_table)
         table_size       = len(participants) / n_t
 
@@ -716,6 +820,9 @@ if not problems:
                 )
             elif obligation_pairs:
                 st.success("✅ Toutes les obligations sont respectées.")
+
+            for names, r_pin, t_pin in pinned_info:
+                st.success(f"🪑 Table imposée : {', '.join(names)} → **rotation {r_pin}, table {t_pin}**")
 
             st.markdown("---")
             st.markdown("### 📤 Exports")
@@ -788,6 +895,6 @@ if not problems:
                         st.write(f"🪑 **Table {table_num}** : {' • '.join(membres)}")
         else:
             if not st.session_state.get('solution'):
-                st.error("❌ Impossible de trouver une solution. Vérifiez vos contraintes d'exclusion.")
+                st.error("❌ Impossible de trouver une solution. Vérifiez vos exclusions et tables imposées.")
 else:
     st.button("🚀 Générer la solution", disabled=True)
